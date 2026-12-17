@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import socket
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -547,6 +549,396 @@ async def test_rate_limit_without_wire_retryable_keeps_legacy_retry(core: MockCo
 
     assert exc_info.value.retryable is None
     assert len(core.requests) == 2
+
+
+# --- The three kinds of 429 -------------------------------------------------
+#
+# One status, three different refusals, and the caller has to do something
+# different about each: wait a moment (per-minute), stop until 00:00 UTC
+# (daily), or upgrade (stored-memory limit, or a plan state that blocks
+# writes). Up to 0.5.2 the daily one could be recognised only by
+# ``retryable is False``, which the stored-memory refusal shares, and its
+# ``retry_after`` is the time to the next UTC midnight: a caller that slept on
+# it slept for up to 24 hours.
+#
+# Bodies and headers below are the engine's own, copied from mnemoverse-core
+# main at 8b7c875 (2026-12-17): ``api/usage.py`` ``_limit_reached`` for the
+# daily limit, ``api/rate_limit.py`` for the per-minute one,
+# ``api/subscription_guard.py`` ``_reject`` for the other two.
+
+_UPGRADE_URL = "https://console.mnemoverse.com/dashboard/usage"
+_DAILY_RESET = datetime(2026, 12, 18, tzinfo=timezone.utc)  # the next 00:00 UTC
+_DAILY_RESET_ISO = _DAILY_RESET.isoformat()  # "2026-12-18T00:00:00+00:00", as core sends it
+_DAILY_RESET_HEADER = str(int(_DAILY_RESET.timestamp()))  # Unix seconds, as core sends it
+_SECONDS_TO_RESET = "13219"  # 20:19:41 UTC to midnight: a wait nobody should sit out
+
+_DAILY_LIMIT_MESSAGE = (
+    "Daily limit used up (1000/1000). It resets at 00:00 UTC on 2026-12-18. "
+    f"Upgrade to continue now: {_UPGRADE_URL}"
+)
+
+
+def _daily_limit_body(reset_at: Any = _DAILY_RESET_ISO) -> dict[str, Any]:
+    return {
+        "code": "RATE_LIMITED",
+        "message": f"Daily limit reached (1000/1000). Upgrade at {_UPGRADE_URL}",
+        "requestId": "req_daily",
+        "retryable": False,
+        "details": {
+            "daily_limit": 1000,
+            "daily_used": 1000,
+            "upgrade_url": _UPGRADE_URL,
+            "reset_at": reset_at,
+        },
+    }
+
+
+def _daily_limit_headers(reset: str | None = _DAILY_RESET_HEADER) -> dict[str, str]:
+    headers = {
+        "Retry-After": _SECONDS_TO_RESET,
+        "X-DailyLimit-Limit": "1000",
+        "X-DailyLimit-Used": "1000",
+        "X-DailyLimit-Remaining": "0",
+    }
+    if reset is not None:
+        headers["X-DailyLimit-Reset"] = reset
+    return headers
+
+
+async def _refused_write(
+    use_async: bool, core: MockCore, *, max_retries: int = 0
+) -> MnemoRateLimitError:
+    """The error a write raises when core answers 429, through either client."""
+    if use_async:
+        async_client = AsyncMnemoClient(
+            base_url=core.url, api_key="mk_test", max_retries=max_retries
+        )
+        try:
+            with pytest.raises(MnemoRateLimitError) as exc_info:
+                await async_client.write("one more memory")
+        finally:
+            await async_client.close()
+    else:
+        sync_client = MnemoClient(base_url=core.url, api_key="mk_test", max_retries=max_retries)
+        with sync_client, pytest.raises(MnemoRateLimitError) as exc_info:
+            sync_client.write("one more memory")
+    return exc_info.value
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_daily_limit_429_is_told_apart_and_says_when_it_resets(
+    use_async: bool, core: MockCore
+) -> None:
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json=_daily_limit_body(),
+        headers=_daily_limit_headers(),
+    )
+
+    error = await _refused_write(use_async, core)
+
+    assert error.is_daily_limit is True
+    assert error.reset_at == _DAILY_RESET
+    # Timezone-aware, in UTC: a naive datetime would compare wrongly against
+    # the caller's own clock.
+    assert error.reset_at is not None
+    assert error.reset_at.utcoffset() == timedelta(0)
+    assert error.daily_limit == 1000
+    assert error.daily_used == 1000
+    # What was already there keeps its meaning.
+    assert error.status == 429
+    assert error.retryable is False
+    assert error.retry_after == float(_SECONDS_TO_RESET)
+    # In words: used up, when it comes back, how to continue now. Nothing
+    # destructive is suggested.
+    assert error.message == _DAILY_LIMIT_MESSAGE
+    assert str(error) == _DAILY_LIMIT_MESSAGE
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_per_minute_429_is_not_the_daily_limit(use_async: bool, core: MockCore) -> None:
+    """The throttle a short wait cures. ``X-RateLimit-Reset`` is when the
+    minute window frees up, not when a daily limit resets, so it is not read."""
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json={
+            "code": "RATE_LIMITED",
+            "message": "Rate limit exceeded (60/min)",
+            "requestId": "req_minute",
+            "retryable": True,
+            "details": None,
+        },
+        headers={
+            "Retry-After": "37",
+            "X-RateLimit-Limit": "60",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "1797538818",
+        },
+    )
+
+    error = await _refused_write(use_async, core)
+
+    assert error.is_daily_limit is False
+    assert error.reset_at is None
+    assert error.daily_limit is None
+    assert error.daily_used is None
+    assert error.retryable is True
+    assert error.retry_after == 37.0
+    assert error.message == "Rate limit exceeded (60/min)"
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    ("status", "reason", "message"),
+    [
+        (
+            "over_limit",
+            "atom_limit_exceeded",
+            "Atom limit exceeded (10,000). Upgrade to continue. Reads continue to work.",
+        ),
+        (
+            "suspended",
+            "subscription_suspended",
+            (
+                "Writes are paused on this account. If a payment is overdue, pay it "
+                "at https://console.mnemoverse.com/dashboard/usage; for anything "
+                "else contact support@mnemoverse.com. Reads continue to work."
+            ),
+        ),
+    ],
+)
+async def test_stored_memory_and_subscription_429_carry_no_reset_time(
+    status: str, reason: str, message: str, use_async: bool, core: MockCore
+) -> None:
+    """Not retryable either, which is why ``retryable is False`` alone never
+    told the daily limit apart. No reset time: waiting does not lift these."""
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json={
+            "code": "RATE_LIMITED",
+            "message": message,
+            "requestId": "req_plan",
+            "retryable": False,
+            "details": {
+                "tier": "free",
+                "status": status,
+                "reason": reason,
+                "grace_until": None,
+                "upgrade_url": _UPGRADE_URL,
+            },
+        },
+    )
+
+    error = await _refused_write(use_async, core)
+
+    assert error.is_daily_limit is False
+    assert error.reset_at is None
+    assert error.daily_limit is None
+    assert error.daily_used is None
+    assert error.retryable is False
+    assert error.retry_after is None
+    assert error.message == message
+
+
+@pytest.mark.parametrize("unparsable", ["tomorrow", "", 1797552000, None])
+async def test_daily_limit_reset_at_falls_back_to_the_header(
+    unparsable: Any, core: MockCore
+) -> None:
+    """``details.reset_at`` is read first; when it cannot be read as an ISO
+    8601 time, ``X-DailyLimit-Reset`` (Unix seconds) says the same thing."""
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json=_daily_limit_body(reset_at=unparsable),
+        headers=_daily_limit_headers(),
+    )
+
+    error = await _refused_write(True, core)
+
+    assert error.is_daily_limit is True
+    assert error.reset_at == _DAILY_RESET
+    assert error.reset_at is not None
+    assert error.reset_at.utcoffset() == timedelta(0)
+    assert error.message == _DAILY_LIMIT_MESSAGE
+
+
+async def test_daily_limit_with_no_readable_reset_time_is_still_the_daily_limit(
+    core: MockCore,
+) -> None:
+    """Neither the body nor the header gives a time. The error is still
+    raised as what it is, with ``reset_at`` of ``None`` and no invented date."""
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json=_daily_limit_body(reset_at="tomorrow"),
+        headers=_daily_limit_headers(reset="soon"),
+    )
+
+    error = await _refused_write(True, core)
+
+    assert error.is_daily_limit is True
+    assert error.reset_at is None
+    assert error.daily_limit == 1000
+    assert error.daily_used == 1000
+    assert error.message == (
+        "Daily limit used up (1000/1000). It resets at 00:00 UTC. "
+        f"Upgrade to continue now: {_UPGRADE_URL}"
+    )
+
+
+@pytest.mark.parametrize("body", [{"detail": "Too Many Requests"}, "Too Many Requests"])
+async def test_daily_limit_is_recognised_from_the_reset_header_alone(
+    body: Any, core: MockCore
+) -> None:
+    """A body that lost its ``details`` on the way (a proxy that rewrites
+    error bodies, say) still leaves the header core sends only with the daily
+    refusal."""
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json=body,
+        headers=_daily_limit_headers(),
+    )
+
+    error = await _refused_write(True, core, max_retries=3)
+
+    assert error.is_daily_limit is True
+    assert error.reset_at == _DAILY_RESET
+    assert error.daily_limit is None
+    assert len(core.requests) == 1  # raised at once, although no body said retryable: false
+    assert error.daily_used is None
+    assert error.retry_after == float(_SECONDS_TO_RESET)
+    assert error.message == (
+        "Daily limit used up. It resets at 00:00 UTC on 2026-12-18. "
+        f"Upgrade to continue now: {_UPGRADE_URL}"
+    )
+
+
+async def test_an_unreadable_reset_header_alone_changes_nothing(core: MockCore) -> None:
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json={"detail": "Too Many Requests"},
+        headers={"Retry-After": "5", "X-DailyLimit-Reset": "soon"},
+    )
+
+    error = await _refused_write(True, core)
+
+    assert error.is_daily_limit is False
+    assert error.reset_at is None
+    assert error.retry_after == 5.0
+    assert error.message == "Too Many Requests"
+
+
+@pytest.mark.parametrize(
+    "reset_at",
+    [
+        "2026-12-18T00:00:00Z",  # the Z suffix, which Python 3.10 does not parse by itself
+        "2026-12-18T00:00:00",  # no offset: the quota day is a UTC day
+        "2026-12-18T01:00:00+01:00",  # another offset: the same instant, reported in UTC
+    ],
+)
+async def test_daily_limit_reset_at_is_always_utc(reset_at: str, core: MockCore) -> None:
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json=_daily_limit_body(reset_at=reset_at),
+        # No header to fall back on: the body value itself has to be read.
+        headers=_daily_limit_headers(reset=None),
+    )
+
+    error = await _refused_write(True, core)
+
+    assert error.reset_at == _DAILY_RESET
+    assert error.reset_at is not None
+    assert error.reset_at.utcoffset() == timedelta(0)
+    assert error.message == _DAILY_LIMIT_MESSAGE
+
+
+class _RecordedSleep:
+    """Stands in for ``asyncio`` inside ``mnemoverse._retry`` only.
+
+    The backoff waits through ``asyncio.sleep``; this records every wait it
+    asks for and returns at once. Replacing the name in that one module leaves
+    the real ``asyncio.sleep`` alone for everything else on the loop.
+    """
+
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    async def sleep(self, delay: float) -> None:
+        self.delays.append(delay)
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_daily_limit_429_is_not_retried_and_never_slept_on(
+    use_async: bool, core: MockCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A regression pin, green before this change as well as after.
+
+    ``Retry-After`` on the daily refusal is hours. The built-in retry must
+    neither wait it out nor spend the remaining attempts on a refusal that
+    cannot change before 00:00 UTC: one request, no sleep at all.
+    """
+    sleeps = _RecordedSleep()
+    monkeypatch.setattr(_retry, "asyncio", sleeps)
+    core.respond(
+        path="/api/v1/memory/write",
+        status=429,
+        json=_daily_limit_body(),
+        headers=_daily_limit_headers(),
+    )
+
+    error = await _refused_write(use_async, core, max_retries=3)
+
+    assert error.retryable is False
+    assert sleeps.delays == []
+    assert len(core.requests) == 1
+
+
+async def test_backoff_never_waits_longer_than_its_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second half of the same pin: the backoff does not read
+    ``Retry-After``. Even for an error that is retried, each wait is the
+    exponential delay capped at two seconds, never the hours a daily refusal
+    names."""
+    sleeps = _RecordedSleep()
+    monkeypatch.setattr(_retry, "asyncio", sleeps)
+
+    async def always_limited() -> None:
+        raise MnemoRateLimitError(retry_after=86_400.0)
+
+    with pytest.raises(MnemoRateLimitError):
+        await _retry.retry_with_backoff(
+            always_limited, max_retries=8, retryable_check=lambda exc: True
+        )
+
+    assert len(sleeps.delays) == 8
+    assert max(sleeps.delays) == 2.0
+
+
+def test_rate_limit_error_constructor_stays_backward_compatible() -> None:
+    """The three arguments that existed keep their position and meaning; the
+    new ones are keyword-only and default to "the server did not say"."""
+    bare = MnemoRateLimitError()
+    assert bare.message == "Rate limit exceeded"
+    assert (bare.status, bare.retry_after, bare.retryable) == (429, None, None)
+    assert (bare.reset_at, bare.daily_limit, bare.daily_used) == (None, None, None)
+    assert bare.is_daily_limit is False
+
+    positional = MnemoRateLimitError("slow down", 5.0, True)
+    assert (positional.message, positional.retry_after, positional.retryable) == (
+        "slow down",
+        5.0,
+        True,
+    )
+    assert positional.is_daily_limit is False
+
+    daily = MnemoRateLimitError("used up", reset_at=_DAILY_RESET, daily_limit=1000, daily_used=1000)
+    assert daily.is_daily_limit is True
+    assert daily.reset_at == _DAILY_RESET
 
 
 async def test_client_errors_do_not_open_the_circuit_breaker(

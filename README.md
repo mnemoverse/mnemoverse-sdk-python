@@ -132,6 +132,43 @@ if page.next_cursor:
 
 Read items carry `created_at` and `provenance` (who wrote it, where from).
 
+## Limits
+
+A plan has three limits: requests a minute, queries a day, and stored
+memories. When any of them is hit the API answers 429 and the client raises
+`MnemoRateLimitError`. The three call for different things, so check which
+one it is:
+
+| Kind of 429 | How to tell | What to do |
+|---|---|---|
+| Daily limit | `e.is_daily_limit` is `True` | Do not wait and do not retry: it resets at 00:00 UTC. Show `e.reset_at`, or upgrade to continue now. |
+| Stored-memory limit, or a plan state that blocks writes | `e.retryable` is `False` and `e.is_daily_limit` is `False` | Waiting does not lift it. For the stored-memory limit, upgrade; `str(e)` says which case it is. Reads keep working. |
+| Per-minute rate limit | neither of the above (`e.retryable` is `True`) | Wait `e.retry_after` seconds, then call again. |
+
+```python
+import time
+
+from mnemoverse import MnemoClient, MnemoRateLimitError
+
+client = MnemoClient()
+try:
+    client.write("Retry with exponential backoff fixed the timeout issue")
+except MnemoRateLimitError as e:
+    if e.is_daily_limit:
+        # Here e.retry_after is the time to 00:00 UTC, up to 24 hours:
+        # do not sleep on it.
+        print(f"Daily limit used up ({e.daily_used}/{e.daily_limit}), resets at {e.reset_at}")
+    elif e.retryable is False:
+        print(e)  # the stored-memory limit or the plan: the message says which
+    else:
+        time.sleep(e.retry_after or 1.0)  # per-minute: a short wait, then call again
+```
+
+`e.reset_at` is a timezone-aware UTC `datetime`, or `None` when the server
+sent no readable time; `e.daily_limit` and `e.daily_used` are integers or
+`None`. The client's built-in retry does not wait on a daily or a
+stored-memory 429: each is raised after one request.
+
 ## Documentation
 
 - [Getting Started](https://mnemoverse.com/docs/api/getting-started)
