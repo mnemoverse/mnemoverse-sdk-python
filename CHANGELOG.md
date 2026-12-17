@@ -21,6 +21,18 @@ keyword argument is a MINOR, even pre-1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **The source distribution no longer includes a development copy of the API
+  schema.** Nothing in the package read the file and it was never part of
+  the wheel, so `pip install mnemoverse` installs the same files as before.
+  The sdist is now an explicit list in `pyproject.toml`
+  (`[tool.hatch.build.targets.sdist]`): the `mnemoverse` package, `tests/`,
+  `README.md`, `LICENSE`, `CHANGELOG.md` and `pyproject.toml`. The CI
+  workflow files and `.gitattributes` are no longer in it either. A test
+  builds the sdist and fails if it contains any other file; the `dev` extra
+  gains `hatchling`, which that test builds with.
+
 ## [0.5.2] — 2026-11-13
 
 Defect fixes only: no public name, signature or request body changes, so a
