@@ -59,9 +59,21 @@ meaning, and no request changes on the wire.
   Code that matched on the old text should check `is_daily_limit` instead.
   The messages of the other 429s are unchanged.
 
-The built-in retry is unchanged and now pinned by tests: a daily-limit 429 is
-raised after one request with no wait, and no backoff delay is longer than
-two seconds whatever `Retry-After` says.
+- **A daily-limit 429 is never retried.** It already was not when the API said
+  `retryable: false`. A response recognised only by its reset header, with no
+  `retryable` in the body, was retried up to three times; it is now raised
+  after one request too. No backoff delay is longer than two seconds whatever
+  `Retry-After` says, as before and now pinned by tests.
+
+- **The source distribution no longer includes a development copy of the API
+  schema.** Nothing in the package read the file and it was never part of
+  the wheel, so `pip install mnemoverse` installs the same files as before.
+  The sdist is now an explicit list in `pyproject.toml`
+  (`[tool.hatch.build.targets.sdist]`): the `mnemoverse` package, `tests/`,
+  `README.md`, `LICENSE`, `CHANGELOG.md` and `pyproject.toml`. The CI
+  workflow files and `.gitattributes` are no longer in it either. A test
+  builds the sdist and fails if it contains any other file; the `dev` extra
+  gains `hatchling`, which that test builds with.
 
 ## [0.5.2] — 2026-11-13
 

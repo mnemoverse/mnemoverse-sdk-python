@@ -179,6 +179,105 @@ async def test_write_response_parses_superseded(use_async: bool, core: MockCore)
     assert [str(sid) for sid in result.superseded] == [superseded_id]
 
 
+# --- write() when the engine does not store ---------------------------------
+#
+# A write the engine declines is an answer, not an error: HTTP 200 with
+# ``stored: false`` and a ``reason``. Which check declined it depends on the
+# organization's admission policy: the novelty check (too close to a memory
+# already stored in the domain) or the exact-duplicate check (the same text is
+# already live there). The bodies are the engine's own, from mnemoverse-core
+# main at 8b7c875 (2026-12-17): ``WriteResponseSchema`` in ``api/schemas.py``,
+# the reasons from ``core/memory_engine.py``. Until now the only
+# ``stored: false`` in this suite was one item of a batch.
+
+_NOT_STORED_BY_NOVELTY: dict[str, object] = {
+    "stored": False,
+    "atom_id": None,
+    "importance": 0.042,
+    "reason": "Below importance threshold (0.042 < 0.1)",
+    "duplicate_of": None,
+    "superseded": [],
+}
+_NOT_STORED_AS_DUPLICATE: dict[str, object] = {
+    "stored": False,
+    "atom_id": None,
+    "importance": 1.0,
+    "reason": "exact_duplicate",
+    "duplicate_of": "550e8400-e29b-41d4-a716-446655440009",  # the atom that already has the text
+    "superseded": [],
+}
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    "body",
+    [_NOT_STORED_BY_NOVELTY, _NOT_STORED_AS_DUPLICATE],
+    ids=["novelty", "exact_duplicate"],
+)
+async def test_write_not_stored_is_a_result_not_an_error(
+    body: dict[str, object], use_async: bool, core: MockCore
+) -> None:
+    """``write()`` returns it: nothing is raised, and nothing is retried.
+
+    The caller reads ``stored`` and ``reason`` to learn that the memory was
+    not kept and why. The clients here do retry (``max_retries=2``), so a
+    refusal mistaken for a failure would show up as a second request.
+    """
+    core.respond(path="/api/v1/memory/write", json=body)
+
+    if use_async:
+        async_client = AsyncMnemoClient(base_url=core.url, api_key="mk_test", max_retries=2)
+        try:
+            result = await async_client.write("something said before")
+        finally:
+            await async_client.close()
+    else:
+        with MnemoClient(base_url=core.url, api_key="mk_test", max_retries=2) as sync_client:
+            result = sync_client.write("something said before")
+
+    assert result.stored is False
+    assert result.reason == body["reason"]
+    assert result.atom_id is None
+    assert result.importance == body["importance"]
+    assert result.superseded == []
+    assert len(core.requests) == 1
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_write_not_stored_survives_fields_this_sdk_does_not_know(
+    use_async: bool, core: MockCore
+) -> None:
+    """A newer engine may say more than ``WriteResponse`` declares.
+
+    ``duplicate_of`` reached core's response after the SDK's model was
+    written; the two fields below it are made up, one of them nested. None of
+    them may break the parsing of the fields the SDK does read.
+    """
+    core.respond(
+        path="/api/v1/memory/write",
+        json={
+            **_NOT_STORED_AS_DUPLICATE,
+            "admission": {"policy": "exact_duplicate", "compared": 1},
+            "hint": None,
+        },
+    )
+
+    if use_async:
+        async_client = AsyncMnemoClient(base_url=core.url, api_key="mk_test", max_retries=0)
+        try:
+            result = await async_client.write("something said before")
+        finally:
+            await async_client.close()
+    else:
+        with MnemoClient(base_url=core.url, api_key="mk_test", max_retries=0) as sync_client:
+            result = sync_client.write("something said before")
+
+    assert result.stored is False
+    assert result.reason == "exact_duplicate"
+    assert result.atom_id is None
+    assert result.superseded == []
+
+
 _SUPERSEDES_IDS = [
     UUID("550e8400-e29b-41d4-a716-446655440001"),  # a UUID object, like feedback's atom_ids
     "550e8400-e29b-41d4-a716-446655440002",  # and a plain string — both must serialize
@@ -704,11 +803,12 @@ async def test_daily_limit_is_recognised_from_the_reset_header_alone(
         headers=_daily_limit_headers(),
     )
 
-    error = await _refused_write(True, core)
+    error = await _refused_write(True, core, max_retries=3)
 
     assert error.is_daily_limit is True
     assert error.reset_at == _DAILY_RESET
     assert error.daily_limit is None
+    assert len(core.requests) == 1  # raised at once, although no body said retryable: false
     assert error.daily_used is None
     assert error.retry_after == float(_SECONDS_TO_RESET)
     assert error.message == (

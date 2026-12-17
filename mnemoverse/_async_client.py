@@ -494,6 +494,8 @@ class AsyncMnemoClient:
         def is_retryable(e: Exception) -> bool:
             if isinstance(e, MnemoError) and e.retryable is not None:
                 return e.retryable
+            if isinstance(e, MnemoRateLimitError) and e.is_daily_limit:
+                return False  # no wait shorter than the day lifts it
             if isinstance(e, MnemoRateLimitError):
                 return True
             if isinstance(e, MnemoError) and e.status and e.status >= 500:
