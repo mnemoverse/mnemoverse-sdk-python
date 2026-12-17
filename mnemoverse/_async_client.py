@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -111,6 +111,66 @@ def _format_validation_errors(data: Any, summary: str) -> str:
         if rendered not in summary:
             parts.append(rendered)
     return "; ".join(parts)
+
+
+# Where the daily refusal sends the caller when its body does not name a page
+# (core's own ``details.upgrade_url`` is used when it is there).
+_UPGRADE_URL = "https://console.mnemoverse.com/dashboard/usage"
+
+
+def _wire_int(value: Any) -> int | None:
+    """An integer from a JSON body, or None. A JSON ``true`` is not a count."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _parse_reset_at(body_value: Any, header_value: str | None) -> datetime | None:
+    """When the daily limit resets, as a timezone-aware UTC datetime.
+
+    Core says it twice on a daily-limit 429 and nowhere else:
+    ``details.reset_at`` (ISO 8601) and the ``X-DailyLimit-Reset`` header (Unix
+    seconds). The body is read first, the header when the body value is absent
+    or cannot be read. ``None`` when neither gives a time: building an error
+    must never fail on a value it cannot parse.
+    """
+    if isinstance(body_value, str):
+        text = body_value.strip()
+        # ``fromisoformat`` accepts a ``Z`` suffix only from Python 3.11.
+        if text[-1:] in ("Z", "z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                # The quota day is a UTC day, so a time with no offset is UTC.
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    if header_value:
+        try:
+            return datetime.fromtimestamp(int(header_value), tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def _daily_limit_message(error: MnemoRateLimitError, upgrade_url: Any) -> str:
+    """Say the daily refusal in words: used up, when it comes back, how to go on now.
+
+    Core's own text ("Daily limit reached (N/M). Upgrade at ...") does not say
+    when the limit resets, and that is the one thing a caller needs to decide
+    not to wait. The only way forward named is the upgrade.
+    """
+    used_up = "Daily limit used up"
+    if error.daily_limit is not None and error.daily_used is not None:
+        used_up = f"{used_up} ({error.daily_used}/{error.daily_limit})"
+    resets = "It resets at 00:00 UTC"
+    if error.reset_at is not None:
+        resets = f"It resets at {error.reset_at:%H:%M} UTC on {error.reset_at:%Y-%m-%d}"
+    if not (isinstance(upgrade_url, str) and upgrade_url.startswith("https://")):
+        upgrade_url = _UPGRADE_URL
+    return f"{used_up}. {resets}. Upgrade to continue now: {upgrade_url}"
 
 
 class AsyncMnemoClient:
@@ -487,7 +547,7 @@ class AsyncMnemoClient:
         if response.status_code < 400:
             return response.json()
 
-        detail, retryable = self._extract_error(response)
+        detail, retryable, details = self._extract_error(response)
 
         if response.status_code == 401 or response.status_code == 403:
             auth_error = MnemoAuthError(detail)
@@ -497,23 +557,56 @@ class AsyncMnemoClient:
             raise auth_error
 
         if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise MnemoRateLimitError(
-                detail,
-                retry_after=float(retry_after) if retry_after else None,
-                retryable=retryable,
-            )
+            raise self._rate_limit_error(response, detail, retryable, details)
 
         raise MnemoError(detail, status=response.status_code, retryable=retryable)
 
     @staticmethod
-    def _extract_error(response: httpx.Response) -> tuple[str, bool | None]:
+    def _rate_limit_error(
+        response: httpx.Response,
+        detail: str,
+        retryable: bool | None,
+        details: dict[str, Any],
+    ) -> MnemoRateLimitError:
+        """Build the error for a 429, telling the daily limit apart.
+
+        Three refusals share the status. Only the daily one carries a reset
+        time and the day's numbers, and only for it is the message rewritten;
+        the per-minute throttle and the plan refusals keep core's text.
+        """
+        retry_after = response.headers.get("Retry-After")
+        reset_at = _parse_reset_at(
+            details.get("reset_at"), response.headers.get("X-DailyLimit-Reset")
+        )
+
+        def build(message: str) -> MnemoRateLimitError:
+            return MnemoRateLimitError(
+                message,
+                retry_after=float(retry_after) if retry_after else None,
+                retryable=retryable,
+                reset_at=reset_at,
+                daily_limit=_wire_int(details.get("daily_limit")),
+                daily_used=_wire_int(details.get("daily_used")),
+            )
+
+        error = build(detail)
+        if error.is_daily_limit:
+            error = build(_daily_limit_message(error, details.get("upgrade_url")))
+        return error
+
+    @staticmethod
+    def _extract_error(response: httpx.Response) -> tuple[str, bool | None, dict[str, Any]]:
+        """The message, core's ``retryable`` verdict, and the ``details`` object.
+
+        ``details`` is ``{}`` when the body has none (or is not a JSON object),
+        so a caller can read a key without checking first.
+        """
         try:
             data = response.json()
             if not isinstance(data, dict):
-                return str(data), None
+                return str(data), None, {}
         except ValueError:
-            return f"HTTP {response.status_code}", None
+            return f"HTTP {response.status_code}", None, {}
 
         summary_value = data.get("detail") or data.get("message")
         summary = str(summary_value) if summary_value else ""
@@ -523,4 +616,9 @@ class AsyncMnemoClient:
         else:
             message = str(summary or specifics or data)
         retryable = data.get("retryable")
-        return message, retryable if isinstance(retryable, bool) else None
+        details = data.get("details")
+        return (
+            message,
+            retryable if isinstance(retryable, bool) else None,
+            details if isinstance(details, dict) else {},
+        )

@@ -21,6 +21,48 @@ keyword argument is a MINOR, even pre-1.0.
 
 ## [Unreleased]
 
+New attributes on `MnemoRateLimitError` and new keyword arguments on its
+constructor, so a MINOR under the rule above. Nothing existing changes
+meaning, and no request changes on the wire.
+
+### Added
+
+- **`MnemoRateLimitError` tells the daily limit apart and says when it
+  resets.** Three refusals share status 429: the per-minute rate limit, the
+  daily limit, and the stored-memory limit (or a plan state that blocks
+  writes). The daily one could be recognised only by `retryable is False`,
+  which the stored-memory refusal shares, and its `retry_after` is the time
+  to the next 00:00 UTC, so a caller that slept on it could sleep for up to
+  24 hours. New on the exception, from both clients:
+  - `is_daily_limit` (a property): `True` only for the daily limit.
+  - `reset_at`: when the daily limit resets, a timezone-aware UTC
+    `datetime`. Read from `details.reset_at` in the error body and, when
+    that is absent or unreadable, from the `X-DailyLimit-Reset` header.
+  - `daily_limit` and `daily_used`: the day's allowance and how much of it
+    is spent.
+
+  For the other two kinds of 429, and for a server that sends none of this,
+  they are `False` and `None`. `reset_at`, `daily_limit` and `daily_used`
+  are also optional keyword-only arguments of the constructor; `message`,
+  `retry_after` and `retryable` keep their position and meaning.
+- **README: a "Limits" section** on the three kinds of 429 and what to do
+  about each: wait `retry_after` for the per-minute limit, do not wait for
+  the daily one, upgrade for the stored-memory one.
+
+### Changed
+
+- **The message of a daily-limit 429 says when the limit resets.** It was
+  the API's own text, which named no time, and is now written by the SDK:
+  - before: `Daily limit reached (1000/1000). Upgrade at https://console.mnemoverse.com/dashboard/usage`
+  - now: `Daily limit used up (1000/1000). It resets at 00:00 UTC on 2026-12-18. Upgrade to continue now: https://console.mnemoverse.com/dashboard/usage`
+
+  Code that matched on the old text should check `is_daily_limit` instead.
+  The messages of the other 429s are unchanged.
+
+The built-in retry is unchanged and now pinned by tests: a daily-limit 429 is
+raised after one request with no wait, and no backoff delay is longer than
+two seconds whatever `Retry-After` says.
+
 ## [0.5.2] — 2026-11-13
 
 Defect fixes only: no public name, signature or request body changes, so a
