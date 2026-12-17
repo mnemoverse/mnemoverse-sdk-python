@@ -62,6 +62,25 @@ dev = [
     # bug about a stranded connection, which is how 0.2.0 shipped one.
     "ruff>=0.4",
     "mypy>=1.10",
+    # The build backend, so tests/test_sdist_contents.py can build the source
+    # distribution in place, with no network, and check what went into it.
+    "hatchling",
+]
+
+# The source distribution is an allow-list. Hatchling's default is every file
+# git tracks, so a file added at the repository root ships to PyPI without
+# anyone deciding that it should. A new file stays out until it is named here;
+# tests/test_sdist_contents.py builds the archive and fails on anything else.
+# The wheel is not affected: it carries the mnemoverse package only.
+# (Hatchling also adds PKG-INFO, and .gitignore, which cannot be excluded.)
+[tool.hatch.build.targets.sdist]
+include = [
+    "/mnemoverse",
+    "/tests",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
 ]
 
 [tool.ruff]
