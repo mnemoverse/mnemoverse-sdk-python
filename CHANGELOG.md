@@ -21,9 +21,13 @@ keyword argument is a MINOR, even pre-1.0.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-17
+
 New attributes on `MnemoRateLimitError` and new keyword arguments on its
-constructor, so a MINOR under the rule above. Nothing existing changes
-meaning, and no request changes on the wire.
+constructor, so a MINOR under the rule above. For existing code two things
+change, both only for the daily-limit 429 and both listed under Changed: the
+text of the message, and no retry when the body carries no `retryable`. No
+request changes on the wire.
 
 ### Added
 
