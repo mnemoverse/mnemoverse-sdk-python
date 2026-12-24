@@ -21,6 +21,8 @@ keyword argument is a MINOR, even pre-1.0.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-24
+
 One new method, new keyword arguments and new response fields, so a MINOR under
 the rule above. A call that uses none of them sends the same request as in
 0.6.0, except for one check on batch items (see Changed). An answer without the
