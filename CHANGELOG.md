@@ -71,6 +71,10 @@ new fields still parses.
   value that is not a full date now raises `ValueError` and names the item. That
   includes a Unix timestamp, which the service accepted as a number: pass
   `datetime.fromtimestamp(seconds, tz=timezone.utc)` instead.
+- **`read()` and `recent()` send an empty `domain` as it is.** `domain=""` was
+  left out of the request, so the call covered every domain of the account. An
+  empty string names a domain that holds nothing. For the whole account leave
+  `domain` out or pass `None`.
 - **README and docstrings: `since` and `until` read the event date.** They said
   "creation time", which is true only for a memory without `occurred_at`. The
   example that catches up on a shared room now passes `time_basis="added"`, and

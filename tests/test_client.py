@@ -1710,6 +1710,24 @@ async def test_read_sends_diversity_when_above_zero(use_async: bool, core: MockC
     assert core.requests[-1].json()["diversity"] == 0.3
 
 
+@pytest.mark.parametrize(
+    ("given", "sent"), [({"domain": ""}, {"domain": ""}), ({"domain": None}, {}), ({}, {})]
+)
+async def test_an_empty_domain_is_sent_and_a_missing_one_is_left_out(
+    given: dict[str, Any], sent: dict[str, Any], client: AsyncMnemoClient, core: MockCore
+) -> None:
+    """Left out, the call covers every domain of the account. An empty one names a
+    domain that holds nothing, so dropping it would answer another question."""
+    core.respond(path="/api/v1/memory/read", json=_READ_EMPTY)
+    core.respond(path="/api/v1/memory/recent", json={"items": [], "next_cursor": None})
+
+    await client.read("x", **given)
+    await client.recent(**given)
+
+    for request in core.requests[-2:]:
+        assert {k: v for k, v in request.json().items() if k == "domain"} == sent
+
+
 async def test_read_omits_diversity_at_zero(client: AsyncMnemoClient, core: MockCore) -> None:
     """0 is the engine's own default, so the body stays byte-identical to what
     an older core accepts."""

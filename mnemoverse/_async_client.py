@@ -413,7 +413,7 @@ class AsyncMnemoClient:
             "min_relevance": min_relevance,
             "include_associations": include_associations,
         }
-        if domain:
+        if domain is not None:
             body["domain"] = domain
         if concepts:
             body["concepts"] = concepts
@@ -480,7 +480,7 @@ class AsyncMnemoClient:
         other ``time_basis`` is refused.
         """
         body: dict[str, Any] = {"limit": limit}
-        if domain:
+        if domain is not None:
             body["domain"] = domain
         if since is not None:
             body["since"] = _isoformat(since)
