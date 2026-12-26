@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
-from typing import Any
+import re
+from datetime import date, datetime, timezone
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -20,6 +21,7 @@ from mnemoverse.types import (
     FeedbackResponse,
     GraphResponse,
     HealthResponse,
+    HistoryResponse,
     ReadResponse,
     RecentResponse,
     StatsResponse,
@@ -57,6 +59,41 @@ def _isoformat(value: datetime | str) -> str:
     form would make round-tripping a cursor-adjacent value needlessly awkward.
     """
     return value.isoformat() if isinstance(value, datetime) else value
+
+
+# An event date has to open with a full calendar date. The service reads a bare
+# number as Unix seconds, so "2026" and "20261104" would be accepted and stored
+# as moments in 1970, and a stored event date cannot be changed.
+_FULL_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _event_date(value: datetime | date | str, field: str = "occurred_at") -> str:
+    """An ``occurred_at`` as the service takes it: ISO 8601 text.
+
+    A time without an offset is sent without one. The service reads it as UTC,
+    which the docstrings say; this function does not decide it for the caller.
+    Whether the date is plausible is left to the service, which has the clock.
+    """
+    if isinstance(value, date):  # every datetime is a date
+        return value.isoformat()
+    if isinstance(value, str) and _FULL_DATE.match(value):
+        return value
+    raise ValueError(
+        f"{field} must be a datetime, a date, or an ISO 8601 string that starts with "
+        f"a full date, such as 2026-11-04 or 2026-11-04T15:30:00+03:00; got {value!r}. "
+        "If only the month or the year is known, leave it out and put the date in the content."
+    )
+
+
+def _batch_item(index: int, item: dict[str, Any]) -> dict[str, Any]:
+    """One item of a batch as it is sent: as given, with its event date as text.
+
+    A new dict when there is a date, because the item belongs to the caller.
+    """
+    occurred_at = item.get("occurred_at")
+    if occurred_at is None:
+        return item
+    return {**item, "occurred_at": _event_date(occurred_at, f"items.{index}.occurred_at")}
 
 
 def _counts_towards_breaker(exc: Exception) -> bool:
@@ -250,8 +287,28 @@ class AsyncMnemoClient:
         external_ref: str | None = None,
         supersedes: list[UUID | str] | None = None,
         fingerprint: str | None = None,
+        occurred_at: datetime | date | str | None = None,
     ) -> WriteResponse:
         """Store a single memory atom.
+
+        A write can be refused without an error, so check ``stored`` on the
+        response. When the exact text is already saved in the same domain,
+        ``duplicate_of`` is the id of the memory that has it. Nothing sent with
+        a refused write is applied: no concepts, no event date, no
+        ``supersedes``.
+
+        ``occurred_at`` is when the remembered thing happened, when that is not
+        the moment of this write: a ``datetime``, a ``date``, or an ISO 8601
+        string that starts with a full date. The service reads a time without a
+        UTC offset as UTC, and a date alone as 00:00 UTC of that day. So pass an
+        aware ``datetime`` for a local time; ``datetime.now()`` is naive. Reads
+        filter and order by this date instead of the time the memory was saved,
+        and it cannot be changed later. Leave it out when only the month or the
+        year is known, for a fact that is still true, and for a plan, and put
+        the date in ``content``. The service refuses a date before 1970 or more
+        than 5 minutes in the future with a :class:`MnemoError` (``status`` 400)
+        and stores nothing. A string that does not start with a full date is a
+        ``ValueError``, raised before any request.
 
         ``supersedes`` marks this write as the correction for one or more
         earlier atoms (own-organization ids, at most 32): the new atom is
@@ -273,6 +330,8 @@ class AsyncMnemoClient:
             body["supersedes"] = [str(sid) for sid in supersedes]
         if fingerprint is not None:
             body["fingerprint"] = fingerprint
+        if occurred_at is not None:
+            body["occurred_at"] = _event_date(occurred_at)
         data = await self._request("POST", "/api/v1/memory/write", json=body)
         return WriteResponse.model_validate(data)
 
@@ -280,8 +339,20 @@ class AsyncMnemoClient:
         self,
         items: list[dict[str, Any]],
     ) -> WriteBatchResponse:
-        """Store up to 500 atoms in one request."""
-        data = await self._request("POST", "/api/v1/memory/write-batch", json={"items": items})
+        """Store up to 500 atoms in one request.
+
+        An item is a dict with the arguments of :meth:`write` under the same
+        names. ``content`` is required; ``supersedes`` and the address of a
+        shared room are not accepted here. ``occurred_at`` takes the same
+        values as in :meth:`write`. One date that is refused, here or by the
+        service, fails the whole request and nothing is stored; the error names
+        the item, as in ``items.3.occurred_at``.
+
+        Each result has ``stored``. A refused item has ``reason`` and, for an
+        exact duplicate, ``duplicate_of``; an item that failed has ``error``.
+        """
+        body = {"items": [_batch_item(index, item) for index, item in enumerate(items)]}
+        data = await self._request("POST", "/api/v1/memory/write-batch", json=body)
         return WriteBatchResponse.model_validate(data)
 
     async def read(
@@ -300,6 +371,7 @@ class AsyncMnemoClient:
         include_history: bool = False,
         fingerprint: str | None = None,
         diversity: float = 0.0,
+        concept: str | None = None,
     ) -> ReadResponse:
         """Query memory with semantic search + Hebbian expansion.
 
@@ -307,7 +379,7 @@ class AsyncMnemoClient:
         ones: each carries ``superseded_by``, and any item that replaced
         something carries ``supersedes``. History competes under the same
         ranking and ``top_k`` as everything else, so a read may return part of
-        a chain; for the whole chain, follow ``superseded_by`` by id.
+        a chain; :meth:`history` follows the chain itself.
         ``fingerprint`` asks for an exact episodic match on a fingerprint given
         at write time (``episodic_hit`` on the response says whether it hit).
 
@@ -317,11 +389,19 @@ class AsyncMnemoClient:
         changes which memories come back, not their scores, and applies only
         when there are more matches than ``top_k`` and ``top_k`` is below 200.
 
-        ``since`` / ``until`` bound the result by creation time, inclusive at
-        both ends; naive datetimes are read as UTC. ``order_by="recency"``
-        re-sorts the matched set newest-first without changing which entries
-        matched. ``exclude_author`` drops one author principal — the
-        "everyone but me" read in a shared room.
+        ``concept`` returns only memories that carry this concept, matched
+        exactly, case included: pass it as an item shows it. It is a filter,
+        unlike ``concepts``, which only bias the ranking. The search stays
+        approximate, so a rare concept can return fewer than ``top_k`` items,
+        or none; :meth:`recent` with the same ``concept`` lists them all.
+
+        ``since`` / ``until`` bound the result by the time of each memory,
+        inclusive at both ends: its ``occurred_at`` when the write gave one,
+        otherwise when it was saved. Naive datetimes are read as UTC.
+        ``order_by="recency"`` re-sorts the matched set newest-first, by the
+        same time, without changing which entries matched. ``exclude_author``
+        drops one author principal: the "everyone but me" read in a shared
+        room.
 
         For "what happened lately" rather than "what do I know about X", use
         :meth:`recent`: search returns what MATCHES, so entries that exist but
@@ -333,7 +413,7 @@ class AsyncMnemoClient:
             "min_relevance": min_relevance,
             "include_associations": include_associations,
         }
-        if domain:
+        if domain is not None:
             body["domain"] = domain
         if concepts:
             body["concepts"] = concepts
@@ -351,6 +431,8 @@ class AsyncMnemoClient:
             body["fingerprint"] = fingerprint
         if diversity:
             body["diversity"] = diversity
+        if concept is not None:
+            body["concept"] = concept
         data = await self._request("POST", "/api/v1/memory/read", json=body)
         return ReadResponse.model_validate(data)
 
@@ -364,6 +446,8 @@ class AsyncMnemoClient:
         limit: int = 20,
         cursor: str | None = None,
         include_history: bool = False,
+        time_basis: Literal["event", "added"] | None = None,
+        concept: str | None = None,
     ) -> RecentResponse:
         """List the newest entries first — no query, complete by construction.
 
@@ -378,9 +462,25 @@ class AsyncMnemoClient:
         response carries ``next_cursor``; passing it back continues the listing
         with no skips and no duplicates even while writes are landing, which
         LIMIT/OFFSET cannot guarantee. An empty feed is a normal empty list.
+
+        ``time_basis`` picks the time that orders the feed and that ``since``,
+        ``until`` and ``cursor`` read. ``"event"``, the service's default, is
+        when the thing happened: the entry's ``occurred_at`` when the write
+        gave one, otherwise ``created_at``. ``"added"`` is when the entry was
+        saved, its ``created_at``. To ask what is new since the last look, pass
+        ``"added"``: by event time, an entry saved now about something older
+        falls before ``since``.
+
+        ``concept`` keeps only the entries that carry this concept, matched
+        exactly, case included: pass it as an entry shows it.
+
+        A cursor is only a position in the feed. It does not carry the filters,
+        so pass the same arguments again with every page: without ``since``, for
+        example, the next page runs past that bound. A cursor sent with the
+        other ``time_basis`` is refused.
         """
         body: dict[str, Any] = {"limit": limit}
-        if domain:
+        if domain is not None:
             body["domain"] = domain
         if since is not None:
             body["since"] = _isoformat(since)
@@ -392,8 +492,37 @@ class AsyncMnemoClient:
             body["cursor"] = cursor
         if include_history:
             body["include_history"] = True
+        if time_basis is not None:
+            body["time_basis"] = time_basis
+        if concept is not None:
+            body["concept"] = concept
         data = await self._request("POST", "/api/v1/memory/recent", json=body)
         return RecentResponse.model_validate(data)
+
+    async def history(self, atom_id: UUID | str) -> HistoryResponse:
+        """List the available revisions of one memory, oldest to newest.
+
+        ``atom_id`` is the id of any of its revisions. A memory replaced with
+        ``supersedes`` is kept, not deleted, and is listed here even when reads
+        hide it. The current revision has ``is_head``. A memory that was never
+        replaced is a list of one.
+
+        Read ``truncated`` and ``dangling`` too. The service reads a limited
+        number of revisions, so a long history comes back as a part, with
+        ``truncated`` set. ``dangling`` lists revisions that are no longer
+        available. When no revision has ``is_head``, the answer does not say
+        which one is current.
+
+        An id that is not a memory of this account is a :class:`MnemoError`
+        with ``status`` 404. That includes entries of a shared room, which
+        cannot be replaced and so have no history. A value that is not a UUID
+        is a ``ValueError``, raised before any request.
+        """
+        # Parsed, not pasted: the id is a segment of the path, and "../stats"
+        # or "x?y" would ask another route.
+        path = f"/api/v1/memory/atoms/{UUID(str(atom_id))}/chain"
+        data = await self._request("GET", path)
+        return HistoryResponse.model_validate(data)
 
     async def graph(
         self,

@@ -12,6 +12,8 @@ from mnemoverse.types import (
     RecentItem,
     Provenance,
     MemoryItem,
+    HistoryResponse,
+    HistoryRevision,
     FeedbackResponse,
     GraphResponse,
     GraphNode,
@@ -20,7 +22,7 @@ from mnemoverse.types import (
     HealthResponse,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "MnemoClient",
@@ -37,6 +39,8 @@ __all__ = [
     "RecentItem",
     "Provenance",
     "MemoryItem",
+    "HistoryResponse",
+    "HistoryRevision",
     "FeedbackResponse",
     "GraphResponse",
     "GraphNode",

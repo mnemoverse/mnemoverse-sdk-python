@@ -97,10 +97,11 @@ async with AsyncMnemoClient(api_key="mk_live_YOUR_KEY") as client:
 
 | Method | Description |
 |--------|-------------|
-| `write(content, concepts, domain, metadata, external_ref, supersedes, fingerprint)` | Store a memory |
+| `write(content, concepts, domain, metadata, external_ref, supersedes, fingerprint, occurred_at)` | Store a memory |
 | `write_batch(items)` | Store up to 500 memories |
-| `read(query, top_k, domain, since, until, order_by, exclude_author, include_history, fingerprint)` | Natural-language search: "what do I know about X" |
-| `recent(domain, since, until, exclude_author, limit, cursor, include_history)` | Newest-first feed: "what happened lately" |
+| `read(query, top_k, domain, since, until, order_by, exclude_author, include_history, fingerprint, concept)` | Natural-language search: "what do I know about X" |
+| `recent(domain, since, until, exclude_author, limit, cursor, include_history, time_basis, concept)` | Newest-first feed: "what happened lately" |
+| `history(atom_id)` | The available revisions of one memory, oldest to newest |
 | `graph(seeds, depth, domain, min_weight, limit)` | Bounded read of the concept-association graph around `seeds` |
 | `feedback(atom_ids, outcome)` | Report success/failure |
 | `stats()` | Memory statistics |
@@ -122,15 +123,110 @@ client = MnemoClient(api_key="mk_live_...")
 
 # Catch up on a shared room. Rooms are SEPARATE stores: pass the address as
 # `domain`, or an unscoped feed will not cover them.
-page = client.recent(domain="xroom:room_01ABC", since="2026-08-01T00:00:00Z", limit=20)
+page = client.recent(
+    domain="xroom:room_01ABC", since="2026-08-01T00:00:00Z", time_basis="added", limit=20
+)
 for item in page.items:
     print(item.created_at, item.content)
 
 if page.next_cursor:
-    page = client.recent(domain="xroom:room_01ABC", cursor=page.next_cursor)
+    page = client.recent(
+        domain="xroom:room_01ABC", since="2026-08-01T00:00:00Z", time_basis="added", limit=20,
+        cursor=page.next_cursor,
+    )
 ```
 
-Read items carry `created_at` and `provenance` (who wrote it, where from).
+`time_basis` picks the time that orders the feed and that `since` and `until`
+read. The default, `"event"`, is the date of the event when the write gave one
+(see below), otherwise the time the entry was saved. `"added"` is always the
+time it was saved. Use `"added"` to ask what is new since your last look: by
+event date, an entry saved now about last month falls before `since`.
+
+`concept="deploy"` keeps only the memories that carry that concept, matched
+exactly. On `recent()` the list is complete. On `read()` it narrows a search,
+and a rare concept can return fewer than `top_k` items.
+
+A cursor is only a position in the feed. It does not carry the filters, so pass
+the same arguments again with every page. The service refuses a cursor sent with
+the other `time_basis`.
+
+Each item carries `created_at` (when it was saved), `occurred_at` (when it
+happened, or `None`) and `provenance` (who wrote it, where from).
+
+### When it happened
+
+A memory about something that happened earlier can carry that date. Pass
+`occurred_at` to `write()`, or set it on an item of `write_batch()`:
+
+```python
+from datetime import date, datetime, timezone
+
+from mnemoverse import MnemoClient
+
+client = MnemoClient()
+
+client.write("Met Ada at the Lyon office.", occurred_at=date(2026, 11, 4))
+client.write_batch([
+    {"content": "The export job failed twice.", "occurred_at": "2026-11-05T08:30:00+01:00"},
+    {
+        "content": "The export job works again.",
+        "occurred_at": datetime(2026, 11, 5, 16, 0, tzinfo=timezone.utc),
+    },
+])
+```
+
+- It takes a `datetime`, a `date`, or an ISO 8601 string that starts with a full
+  date.
+- A time without a UTC offset is read as UTC, and a date alone as 00:00 UTC of
+  that day. `datetime.now()` has no offset; `datetime.now(timezone.utc)` does.
+- It cannot be changed later. Leave it out when only the month or the year is
+  known, for a fact that is still true, and for a plan. Put those dates in
+  `content`.
+- The service refuses a date before 1970 or more than 5 minutes in the future
+  with a `MnemoError` (`status` 400), and nothing is stored. A value that does
+  not start with a full date, such as `"2026"` or `"20261104"`, raises
+  `ValueError` before any request.
+
+### When a write is refused
+
+The hosted service refuses a write as a duplicate only when its exact text is
+already saved in the same domain. That is an answer, not an error, so check the
+result. `duplicate_of` is the id of the memory that has the text:
+
+```python
+result = client.write("User prefers dark mode.", concepts=["ui"])
+if result.duplicate_of is not None:
+    print("Already saved as", result.duplicate_of)
+elif not result.stored:
+    print("Not stored:", result.reason)
+```
+
+Nothing sent with a refused write is applied: the saved memory keeps its own
+concepts and dates. Each result of `write_batch()` has the same `duplicate_of`
+and `reason`.
+
+### What a memory said before
+
+`supersedes` replaces a memory with a new one. The old one is kept, and
+`history()` lists the available revisions, oldest to newest, from the id of any
+of them:
+
+```python
+old = client.read("where is the office?").items[0]
+client.write("The office is in Paris.", supersedes=[old.atom_id])
+
+history = client.history(old.atom_id)
+for revision in history.revisions:
+    print(revision.created_at, revision.content, "(current)" if revision.is_head else "")
+if history.truncated or history.dangling:
+    print("This is a part of the history.")
+```
+
+The service reads a limited number of revisions, so a long history comes back as
+a part, with `history.truncated` set. `history.dangling` lists the ids of
+revisions that are no longer available. When no revision has `is_head`, the
+answer does not say which one is current. For an entry of a shared room the
+service answers 404: an entry there cannot be replaced.
 
 ## Limits
 

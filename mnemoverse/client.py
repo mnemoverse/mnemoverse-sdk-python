@@ -7,9 +7,9 @@ import atexit
 import threading
 import weakref
 from collections.abc import Coroutine
-from datetime import datetime
+from datetime import date, datetime
 from inspect import CORO_CREATED, getcoroutinestate
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import UUID
 
 from mnemoverse._async_client import AsyncMnemoClient
@@ -17,6 +17,7 @@ from mnemoverse.types import (
     FeedbackResponse,
     GraphResponse,
     HealthResponse,
+    HistoryResponse,
     ReadResponse,
     RecentResponse,
     StatsResponse,
@@ -349,8 +350,22 @@ class MnemoClient:
         external_ref: str | None = None,
         supersedes: list[UUID | str] | None = None,
         fingerprint: str | None = None,
+        occurred_at: datetime | date | str | None = None,
     ) -> WriteResponse:
         """Store a single memory atom.
+
+        A write can be refused without an error, so check ``stored`` on the
+        response. When the exact text is already saved in the same domain,
+        ``duplicate_of`` is the id of the memory that has it. Nothing sent with
+        a refused write is applied.
+
+        ``occurred_at`` is when the remembered thing happened, when that is not
+        the moment of this write: a ``datetime``, a ``date``, or an ISO 8601
+        string that starts with a full date. The service reads a time without a
+        UTC offset as UTC (``datetime.now()`` has none), and a date alone as
+        00:00 UTC of that day. It refuses a date before 1970 or more than 5
+        minutes in the future. The date cannot be changed later; see
+        :meth:`AsyncMnemoClient.write` for when to leave it out.
 
         ``supersedes`` marks this write as the correction for one or more
         earlier atoms (own-organization ids, at most 32): the new atom is
@@ -365,11 +380,19 @@ class MnemoClient:
                 content, concepts=concepts, domain=domain,
                 metadata=metadata, external_ref=external_ref,
                 supersedes=supersedes, fingerprint=fingerprint,
+                occurred_at=occurred_at,
             )
         )
 
     def write_batch(self, items: list[dict[str, Any]]) -> WriteBatchResponse:
-        """Store up to 500 atoms in one request."""
+        """Store up to 500 atoms in one request.
+
+        An item is a dict with the arguments of :meth:`write` under the same
+        names, ``occurred_at`` included; ``supersedes`` and the address of a
+        shared room are not accepted here. One date that is refused fails the
+        whole request, and the error names the item. A refused item of the
+        result has ``reason`` and, for an exact duplicate, ``duplicate_of``.
+        """
         return self._run(self._async_client.write_batch(items))
 
     def read(
@@ -388,18 +411,22 @@ class MnemoClient:
         include_history: bool = False,
         fingerprint: str | None = None,
         diversity: float = 0.0,
+        concept: str | None = None,
     ) -> ReadResponse:
         """Query memory with semantic search + Hebbian expansion.
 
         ``include_history=True`` returns superseded revisions alongside live
         ones (each carries ``superseded_by``); ``fingerprint`` asks for an exact
         episodic match on a fingerprint given at write time. ``diversity`` (0 to 1)
-        keeps near-copies from taking several slots.
+        keeps near-copies from taking several slots. ``concept`` returns only
+        memories that carry this concept, matched exactly; unlike ``concepts``,
+        it is a filter.
 
-        ``since`` / ``until`` bound the result by creation time, inclusive at
-        both ends. ``order_by="recency"`` re-sorts the matched set newest-first
-        without changing which entries matched. ``exclude_author`` drops one
-        author principal.
+        ``since`` / ``until`` bound the result by the time of each memory,
+        inclusive at both ends: its ``occurred_at`` when the write gave one,
+        otherwise when it was saved. ``order_by="recency"`` re-sorts the matched
+        set newest-first, by the same time, without changing which entries
+        matched. ``exclude_author`` drops one author principal.
 
         For "what happened lately" rather than "what do I know about X", use
         :meth:`recent` — search returns what MATCHES, so entries that exist but
@@ -414,7 +441,7 @@ class MnemoClient:
                 since=since, until=until,
                 order_by=order_by, exclude_author=exclude_author,
                 include_history=include_history, fingerprint=fingerprint,
-                diversity=diversity,
+                diversity=diversity, concept=concept,
             )
         )
 
@@ -428,6 +455,8 @@ class MnemoClient:
         limit: int = 20,
         cursor: str | None = None,
         include_history: bool = False,
+        time_basis: Literal["event", "added"] | None = None,
+        concept: str | None = None,
     ) -> RecentResponse:
         """List the newest entries first — no query, complete by construction.
 
@@ -436,14 +465,39 @@ class MnemoClient:
         ``next_cursor``, which continues the listing with no skips and no
         duplicates even while writes are landing. ``include_history=True``
         includes superseded revisions, each carrying ``superseded_by``.
+
+        ``time_basis`` picks the time that orders the feed and that ``since``,
+        ``until`` and ``cursor`` read: ``"event"``, the service's default, is
+        ``occurred_at`` when the write gave one, otherwise ``created_at``;
+        ``"added"`` is always ``created_at``, the one to ask what is new since
+        the last look. ``concept`` keeps only the entries that carry this
+        concept, matched exactly. A cursor carries none of the filters: pass the
+        same arguments again with every page.
         """
         return self._run(
             self._async_client.recent(
                 domain=domain, since=since, until=until,
                 exclude_author=exclude_author, limit=limit, cursor=cursor,
                 include_history=include_history,
+                time_basis=time_basis, concept=concept,
             )
         )
+
+    def history(self, atom_id: UUID | str) -> HistoryResponse:
+        """List the available revisions of one memory, oldest to newest.
+
+        ``atom_id`` is the id of any of its revisions. A memory replaced with
+        ``supersedes`` is kept, not deleted, and is listed here even when reads
+        hide it. The current revision has ``is_head``. A long history comes back
+        as a part, with ``truncated`` set, and ``dangling`` lists revisions that
+        are no longer available. When no revision has ``is_head``, the answer
+        does not say which one is current.
+
+        An id that is not a memory of this account is a :class:`MnemoError`
+        with ``status`` 404, and so is an entry of a shared room, which has no
+        history. A value that is not a UUID is a ``ValueError``.
+        """
+        return self._run(self._async_client.history(atom_id))
 
     def graph(
         self,

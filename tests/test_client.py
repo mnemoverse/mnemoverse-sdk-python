@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import socket
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -21,6 +21,8 @@ import pytest
 
 from mnemoverse import (
     AsyncMnemoClient,
+    HistoryResponse,
+    HistoryRevision,
     MnemoAuthError,
     MnemoClient,
     MnemoError,
@@ -240,6 +242,9 @@ async def test_write_not_stored_is_a_result_not_an_error(
     assert result.atom_id is None
     assert result.importance == body["importance"]
     assert result.superseded == []
+    # The id of the memory that already has the text, and only for that refusal.
+    duplicate_of = None if result.duplicate_of is None else str(result.duplicate_of)
+    assert duplicate_of == body["duplicate_of"]
     assert len(core.requests) == 1
 
 
@@ -249,9 +254,8 @@ async def test_write_not_stored_survives_fields_this_sdk_does_not_know(
 ) -> None:
     """A newer engine may say more than ``WriteResponse`` declares.
 
-    ``duplicate_of`` reached core's response after the SDK's model was
-    written; the two fields below it are made up, one of them nested. None of
-    them may break the parsing of the fields the SDK does read.
+    The two fields added below are made up, one of them nested. Neither may
+    break the parsing of the fields the SDK does read.
     """
     core.respond(
         path="/api/v1/memory/write",
@@ -1706,6 +1710,24 @@ async def test_read_sends_diversity_when_above_zero(use_async: bool, core: MockC
     assert core.requests[-1].json()["diversity"] == 0.3
 
 
+@pytest.mark.parametrize(
+    ("given", "sent"), [({"domain": ""}, {"domain": ""}), ({"domain": None}, {}), ({}, {})]
+)
+async def test_an_empty_domain_is_sent_and_a_missing_one_is_left_out(
+    given: dict[str, Any], sent: dict[str, Any], client: AsyncMnemoClient, core: MockCore
+) -> None:
+    """Left out, the call covers every domain of the account. An empty one names a
+    domain that holds nothing, so dropping it would answer another question."""
+    core.respond(path="/api/v1/memory/read", json=_READ_EMPTY)
+    core.respond(path="/api/v1/memory/recent", json={"items": [], "next_cursor": None})
+
+    await client.read("x", **given)
+    await client.recent(**given)
+
+    for request in core.requests[-2:]:
+        assert {k: v for k, v in request.json().items() if k == "domain"} == sent
+
+
 async def test_read_omits_diversity_at_zero(client: AsyncMnemoClient, core: MockCore) -> None:
     """0 is the engine's own default, so the body stays byte-identical to what
     an older core accepts."""
@@ -1878,3 +1900,463 @@ async def test_recent_items_carry_the_revision_chain(
     old, tip = result.items
     assert str(old.superseded_by) == "550e8400-e29b-41d4-a716-446655440002"
     assert tip.superseded_by is None and tip.supersedes == []
+
+
+# --- 0.7.0: event dates, exact duplicates, the history of one memory --------
+#
+# Paths, field names and answers follow the API's published schema,
+# https://core.mnemoverse.com/openapi.json, as served on 2026-12-24.
+
+_V1 = "550e8400-e29b-41d4-a716-446655440001"
+_V2 = "550e8400-e29b-41d4-a716-446655440002"
+_GONE = "550e8400-e29b-41d4-a716-446655440003"
+
+
+async def _call(use_async: bool, core: MockCore, method: str, *args: Any, **kwargs: Any) -> Any:
+    """One call through either client. Both must put the same request on the wire."""
+    if use_async:
+        async with AsyncMnemoClient(
+            base_url=core.url, api_key="mk_test", max_retries=0
+        ) as async_client:
+            return await getattr(async_client, method)(*args, **kwargs)
+    with MnemoClient(base_url=core.url, api_key="mk_test", max_retries=0) as sync_client:
+        return getattr(sync_client, method)(*args, **kwargs)
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    ("occurred_at", "on_the_wire"),
+    [
+        pytest.param(date(2026, 11, 4), "2026-11-04", id="date"),
+        pytest.param(
+            datetime(2026, 11, 4, 15, 30, tzinfo=timezone(timedelta(hours=3))),
+            "2026-11-04T15:30:00+03:00",
+            id="aware datetime",
+        ),
+        # The service reads a time without an offset as UTC. The client sends
+        # it as it is and does not write an offset in for the caller.
+        pytest.param(datetime(2026, 11, 4, 15, 30), "2026-11-04T15:30:00", id="naive datetime"),
+        pytest.param("2026-11-04", "2026-11-04", id="date string"),
+        pytest.param("2026-11-04T15:30:00Z", "2026-11-04T15:30:00Z", id="instant string"),
+    ],
+)
+async def test_write_sends_the_event_date(
+    occurred_at: Any, on_the_wire: str, use_async: bool, core: MockCore
+) -> None:
+    await _call(use_async, core, "write", "met Ada", occurred_at=occurred_at)
+
+    assert core.requests[-1].json().get("occurred_at") == on_the_wire
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_write_batch_sends_the_event_date_of_each_item(
+    use_async: bool, core: MockCore
+) -> None:
+    """An item takes the same values as ``write()``, and JSON has no date type:
+    a ``datetime`` forwarded as it is would fail before it reached the wire.
+    The dicts belong to the caller and stay as they were."""
+    items = [
+        {"content": "a", "occurred_at": datetime(2026, 11, 4, 15, 30, tzinfo=timezone.utc)},
+        {"content": "b", "occurred_at": date(2026, 11, 5)},
+        {"content": "c", "occurred_at": "2026-11-06"},
+        {"content": "d", "occurred_at": None},
+        {"content": "e"},
+    ]
+    as_given = [dict(item) for item in items]
+
+    await _call(use_async, core, "write_batch", items)
+
+    assert core.requests[-1].json() == {
+        "items": [
+            {"content": "a", "occurred_at": "2026-11-04T15:30:00+00:00"},
+            {"content": "b", "occurred_at": "2026-11-05"},
+            {"content": "c", "occurred_at": "2026-11-06"},
+            {"content": "d", "occurred_at": None},
+            {"content": "e"},
+        ]
+    }
+    assert items == as_given
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    "occurred_at",
+    ["2026", "20261104", "2026-11", "4 November 2026", "", 2026, 1762268400.0],
+    ids=repr,
+)
+async def test_an_event_date_that_is_not_a_full_date_never_leaves_the_client(
+    occurred_at: Any, use_async: bool, core: MockCore
+) -> None:
+    """The service reads a bare number as Unix seconds: "2026" and "20261104"
+    would be stored as moments in 1970, and a stored event date cannot be
+    changed. In a batch the error says which item it is."""
+    with pytest.raises(ValueError, match=r"^occurred_at must be "):
+        await _call(use_async, core, "write", "met Ada", occurred_at=occurred_at)
+    with pytest.raises(ValueError, match=r"^items\.1\.occurred_at must be "):
+        await _call(
+            use_async,
+            core,
+            "write_batch",
+            [{"content": "a"}, {"content": "b", "occurred_at": occurred_at}],
+        )
+
+    assert core.requests == []
+
+
+_NEXT_DECADE = date(2030, 1, 1)
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs", "path", "loc"),
+    [
+        pytest.param(
+            "write",
+            ("a plan",),
+            {"occurred_at": _NEXT_DECADE},
+            "write",
+            ["body", "occurred_at"],
+            id="write",
+        ),
+        pytest.param(
+            "write_batch",
+            ([{"content": "a plan", "occurred_at": _NEXT_DECADE}],),
+            {},
+            "write-batch",
+            ["body", "items", 0, "occurred_at"],
+            id="write_batch",
+        ),
+    ],
+)
+async def test_an_event_date_the_service_refuses_is_an_error_that_says_why(
+    method: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    path: str,
+    loc: list[Any],
+    use_async: bool,
+    core: MockCore,
+) -> None:
+    """A date in the future or before 1970 is the service's to refuse: it has
+    the clock. The caller gets the field and the reason, and no retry."""
+    reason = (
+        "Value error, occurred_at may not be in the future (more than 5 minutes "
+        "ahead of the server clock); got 2030-01-01T00:00:00+00:00"
+    )
+    core.respond(
+        path=f"/api/v1/memory/{path}",
+        status=400,
+        json={
+            "code": "VALIDATION_ERROR",
+            "message": "Request validation failed",
+            "requestId": "req_1",
+            "retryable": False,
+            "details": {"errors": [{"loc": loc, "msg": reason, "type": "value_error"}]},
+        },
+    )
+
+    with pytest.raises(MnemoError) as exc_info:
+        await _call(use_async, core, method, *args, **kwargs)
+
+    field = ".".join(str(part) for part in loc[1:])
+    assert str(exc_info.value) == f"Request validation failed ({field}: {reason})"
+    assert exc_info.value.status == 400
+    assert exc_info.value.retryable is False
+
+
+# The service leaves ``occurred_at`` out of an entry whose write gave none, and
+# a service from before the field never sends it.
+_ENTRY_EVENT_DATES = [
+    pytest.param(
+        {"occurred_at": "2026-11-04T12:30:00Z"},
+        datetime(2026, 11, 4, 12, 30, tzinfo=timezone.utc),
+        id="with",
+    ),
+    pytest.param({}, None, id="without"),
+]
+
+
+@pytest.mark.parametrize(("sent", "expected"), _ENTRY_EVENT_DATES)
+async def test_read_items_carry_the_event_date(
+    sent: dict[str, Any], expected: datetime | None, client: AsyncMnemoClient, core: MockCore
+) -> None:
+    core.respond(
+        path="/api/v1/memory/read", json={**_READ_EMPTY, "items": [{**_TIP_ITEM, **sent}]}
+    )
+
+    result = await client.read("x")
+
+    assert result.items[0].occurred_at == expected
+
+
+@pytest.mark.parametrize(("sent", "expected"), _ENTRY_EVENT_DATES)
+async def test_recent_items_carry_the_event_date(
+    sent: dict[str, Any], expected: datetime | None, client: AsyncMnemoClient, core: MockCore
+) -> None:
+    entry = {
+        "atom_id": ATOM_ID,
+        "content": "met Ada",
+        "domain": "general",
+        "created_at": "2026-12-24T09:15:00Z",
+        **sent,
+    }
+    core.respond(path="/api/v1/memory/recent", json={"items": [entry], "next_cursor": None})
+
+    result = await client.recent()
+
+    assert result.items[0].occurred_at == expected
+    assert result.items[0].created_at == datetime(2026, 12, 24, 9, 15, tzinfo=timezone.utc)
+
+
+async def test_write_parses_an_answer_without_duplicate_of(
+    client: AsyncMnemoClient, core: MockCore
+) -> None:
+    """A service from before the field. The answers that carry it are in
+    ``test_write_not_stored_is_a_result_not_an_error``."""
+    core.respond(path="/api/v1/memory/write", json={"stored": True, "atom_id": ATOM_ID})
+
+    result = await client.write("met Ada")
+
+    assert result.stored is True
+    assert result.duplicate_of is None
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_write_batch_says_which_item_is_a_duplicate_and_of_what(
+    use_async: bool, core: MockCore
+) -> None:
+    """A refused item is not a failed one: ``error`` stays empty, so without
+    ``reason`` and ``duplicate_of`` the caller could not tell why it was not
+    stored."""
+    core.respond(
+        path="/api/v1/memory/write-batch",
+        json={
+            "total_count": 2,
+            "stored_count": 1,
+            "results": [
+                {
+                    "index": 0,
+                    "stored": True,
+                    "atom_id": ATOM_ID,
+                    "importance": 1.0,
+                    "reason": "",
+                    "error": None,
+                    "duplicate_of": None,
+                },
+                {
+                    "index": 1,
+                    "stored": False,
+                    "atom_id": None,
+                    "importance": 1.0,
+                    "reason": "exact_duplicate",
+                    "error": None,
+                    "duplicate_of": _V1,
+                },
+            ],
+        },
+    )
+
+    result = await _call(
+        use_async, core, "write_batch", [{"content": "new"}, {"content": "said before"}]
+    )
+
+    stored, refused = result.results
+    assert (stored.reason, stored.duplicate_of) == ("", None)
+    assert (refused.reason, refused.duplicate_of) == ("exact_duplicate", UUID(_V1))
+    assert refused.error is None
+
+
+async def test_write_batch_parses_results_without_reason_and_duplicate_of(
+    client: AsyncMnemoClient, core: MockCore
+) -> None:
+    """The answer of a service from before the two fields."""
+    core.respond(
+        path="/api/v1/memory/write-batch",
+        json={
+            "total_count": 1,
+            "stored_count": 0,
+            "results": [{"index": 0, "stored": False, "error": None}],
+        },
+    )
+
+    result = await client.write_batch([{"content": "said before"}])
+
+    assert result.results[0].reason == ""
+    assert result.results[0].duplicate_of is None
+
+
+_HISTORY = {
+    "atom_id": _V1,
+    "revisions": [
+        {
+            "id": _V1,
+            "content": "The office is in Lyon.",
+            "domain": "work",
+            "concepts": ["office"],
+            "created_at": "2026-10-01T09:00:00Z",
+            "superseded_by": _V2,
+            "is_head": False,
+        },
+        {
+            "id": _V2,
+            "content": "The office is in Paris.",
+            "domain": "work",
+            "concepts": ["office", "paris"],
+            "created_at": "2026-12-01T09:00:00Z",
+            "supersedes": [_V1],
+            "is_head": True,
+        },
+    ],
+    "dangling": [],
+    "truncated": False,
+}
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize("atom_id", [_V1, UUID(_V1)], ids=["str", "UUID"])
+async def test_history_lists_every_revision_of_one_memory(
+    atom_id: UUID | str, use_async: bool, core: MockCore
+) -> None:
+    core.respond(path=f"/api/v1/memory/atoms/{_V1}/chain", json=_HISTORY)
+
+    result = await _call(use_async, core, "history", atom_id)
+
+    assert core.requests[-1].method == "GET"
+    assert core.requests[-1].content == b""
+    assert isinstance(result, HistoryResponse)
+    # Every field of the answer is kept, so it reads back as it was sent. The
+    # links the service left out are there, and empty.
+    old, current = _HISTORY["revisions"]
+    assert result.model_dump(mode="json") == {
+        **_HISTORY,
+        "revisions": [{**old, "supersedes": []}, {**current, "superseded_by": None}],
+    }
+    assert isinstance(result.revisions[1], HistoryRevision)
+    assert result.revisions[1].supersedes == [result.revisions[0].id] == [UUID(_V1)]
+    assert result.revisions[1].created_at == datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+
+
+async def test_history_says_what_it_could_not_return(
+    client: AsyncMnemoClient, core: MockCore
+) -> None:
+    """The revision that replaced this one is no longer available, and the
+    service stopped early. Neither is an error, so both must reach the caller:
+    without them the last entry would pass for the current one."""
+    old = {**_HISTORY["revisions"][0], "superseded_by": _GONE}
+    core.respond(
+        path=f"/api/v1/memory/atoms/{_V1}/chain",
+        json={"atom_id": _V1, "revisions": [old], "dangling": [_GONE], "truncated": True},
+    )
+
+    result = await client.history(_V1)
+
+    assert [revision.is_head for revision in result.revisions] == [False]
+    assert result.dangling == [UUID(_GONE)]
+    assert result.truncated is True
+
+
+async def test_history_parses_an_answer_with_the_required_fields_only(
+    client: AsyncMnemoClient, core: MockCore
+) -> None:
+    """A memory that was never replaced: the links are left out of the JSON."""
+    core.respond(
+        path=f"/api/v1/memory/atoms/{_V1}/chain",
+        json={
+            "atom_id": _V1,
+            "revisions": [
+                {
+                    "id": _V1,
+                    "content": "The office is in Lyon.",
+                    "domain": "work",
+                    "created_at": "2026-10-01T09:00:00Z",
+                    "is_head": True,
+                }
+            ],
+        },
+    )
+
+    result = await client.history(_V1)
+
+    (only,) = result.revisions
+    assert only.is_head is True
+    assert (only.concepts, only.supersedes, only.superseded_by) == ([], [], None)
+    assert (result.dangling, result.truncated) == ([], False)
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_history_of_an_unknown_memory_is_a_404(use_async: bool, core: MockCore) -> None:
+    core.respond(
+        path=f"/api/v1/memory/atoms/{_GONE}/chain",
+        status=404,
+        json={
+            "code": "NOT_FOUND",
+            "message": f"Atom {_GONE} not found",
+            "requestId": "req_1",
+            "retryable": False,
+            "details": None,
+        },
+    )
+
+    with pytest.raises(MnemoError, match="not found") as exc_info:
+        await _call(use_async, core, "history", _GONE)
+
+    assert exc_info.value.status == 404
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    "atom_id", ["", "abc", "..", f"{_V1}/../../stats", f"{_V1}?x=1", None], ids=repr
+)
+async def test_history_takes_nothing_but_a_memory_id(
+    atom_id: Any, use_async: bool, core: MockCore
+) -> None:
+    """The id becomes a part of the path, so anything else could ask another
+    route. ``None`` is the ``atom_id`` of a write that was not stored."""
+    with pytest.raises(ValueError, match="UUID"):
+        await _call(use_async, core, "history", atom_id)
+
+    assert core.requests == []
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    ("method", "args", "field", "value"),
+    [
+        pytest.param("recent", (), "time_basis", "added", id="recent time_basis"),
+        pytest.param("recent", (), "concept", "deploy", id="recent concept"),
+        pytest.param("read", ("x",), "concept", "deploy", id="read concept"),
+        # The service refuses an empty concept. Dropped here, it would turn
+        # into an unfiltered answer that looks like a filtered one.
+        pytest.param("recent", (), "concept", "", id="recent empty concept"),
+        pytest.param("read", ("x",), "concept", "", id="read empty concept"),
+    ],
+)
+async def test_the_new_filters_reach_the_wire(
+    method: str, args: tuple[Any, ...], field: str, value: str, use_async: bool, core: MockCore
+) -> None:
+    await _call(use_async, core, method, *args, **{field: value})
+
+    assert core.requests[-1].json().get(field) == value
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+@pytest.mark.parametrize(
+    ("method", "args", "body"),
+    [
+        ("write", ("m",), {"content": "m", "domain": "general"}),
+        ("write_batch", ([{"content": "m"}],), {"items": [{"content": "m"}]}),
+        (
+            "read",
+            ("x",),
+            {"query": "x", "top_k": 10, "min_relevance": 0.3, "include_associations": True},
+        ),
+        ("recent", (), {"limit": 20}),
+    ],
+    ids=["write", "write_batch", "read", "recent"],
+)
+async def test_a_call_that_uses_nothing_new_sends_what_0_6_0_sent(
+    method: str, args: tuple[Any, ...], body: dict[str, Any], use_async: bool, core: MockCore
+) -> None:
+    await _call(use_async, core, method, *args)
+
+    assert core.requests[-1].json() == body

@@ -21,6 +21,66 @@ keyword argument is a MINOR, even pre-1.0.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-24
+
+One new method, new keyword arguments and new response fields, so a MINOR under
+the rule above. A call that uses none of them sends the same request as in
+0.6.0, except for one check on batch items (see Changed). An answer without the
+new fields still parses.
+
+### Added
+
+- **`occurred_at` on `write()` and on every item of `write_batch()`:** when the
+  remembered thing happened, when that is not the moment of the write. It takes
+  a `datetime`, a `date`, or an ISO 8601 string that starts with a full date. A
+  time without a UTC offset is sent as it is, and the service reads it as UTC; a
+  date alone is 00:00 UTC of that day. Reads filter and order by this date, and
+  it cannot be changed later. The service refuses a date before 1970 or more
+  than 5 minutes in the future (`MnemoError`, `status` 400) and stores nothing.
+  A value that does not start with a full date (`"2026"`, `"20261104"`) raises
+  `ValueError` before any request, because the service would read it as Unix
+  seconds and store a moment in 1970.
+- **`occurred_at` on `MemoryItem` and `RecentItem`.** `None` when the write gave
+  no date.
+- **`history(atom_id)`:** the available revisions of one memory, oldest to
+  newest, from the id of any of them (`GET /memory/atoms/{id}/chain`). A memory
+  replaced with `supersedes` is kept, and this lists it even when reads hide it.
+  The service reads a limited number of revisions, so a long history comes back
+  as a part, with `truncated` set. `dangling` holds the ids that are no longer
+  available. The current revision has `is_head`; when none has it, the answer
+  does not say which one is current. New public types: `HistoryResponse` and
+  `HistoryRevision`.
+- **`duplicate_of` on `WriteResponse`:** the id of the memory that already has
+  the same text, when the write was refused as an exact duplicate. `None` in
+  every other case.
+- **`reason` and `duplicate_of` on `WriteBatchItemResult`.** A refused item of a
+  batch said only `stored=False`; the service sent the reason and the client
+  dropped it.
+- **`time_basis` on `recent()`:** the time that orders the feed and that
+  `since`, `until` and `cursor` read. `"event"`, the service's default, is
+  `occurred_at` when the write gave one, otherwise `created_at`. `"added"` is
+  always `created_at`, the one to ask what is new since the last look. A cursor
+  continues only the `time_basis` it was returned under.
+- **`concept` on `read()` and `recent()`:** only the memories that carry this
+  concept, matched exactly. It is a filter; `concepts` on `read()` is still a
+  hint for the ranking. A cursor does not carry it, so send it with every page.
+
+### Changed
+
+- **`write_batch()` checks the `occurred_at` of its items.** 0.6.0 forwarded the
+  items unread, so an ISO 8601 string already worked there and still does. A
+  value that is not a full date now raises `ValueError` and names the item. That
+  includes a Unix timestamp, which the service accepted as a number: pass
+  `datetime.fromtimestamp(seconds, tz=timezone.utc)` instead.
+- **`read()` and `recent()` send an empty `domain` as it is.** `domain=""` was
+  left out of the request, so the call covered every domain of the account. An
+  empty string names a domain that holds nothing. For the whole account leave
+  `domain` out or pass `None`.
+- **README and docstrings: `since` and `until` read the event date.** They said
+  "creation time", which is true only for a memory without `occurred_at`. The
+  example that catches up on a shared room now passes `time_basis="added"`, and
+  `since` again with the second page: a cursor carries none of the filters.
+
 ## [0.6.0] — 2026-12-17
 
 New attributes on `MnemoRateLimitError` and new keyword arguments on its
