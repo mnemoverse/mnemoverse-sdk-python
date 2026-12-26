@@ -159,13 +159,14 @@ class HistoryRevision(BaseModel):
 
 
 class HistoryResponse(BaseModel):
-    """Every revision of one memory, oldest to newest.
+    """The available revisions of one memory, oldest to newest.
 
     ``atom_id`` is the id that was asked about. ``dangling`` lists the ids this
     history points to that are no longer available; when the revision that
     replaced the last one is among them, no revision has ``is_head``.
     ``truncated`` is ``True`` when the service stopped before it had read the
-    whole history, so ``revisions`` is a part of it.
+    whole history, so ``revisions`` is a part of it. Without a revision that has
+    ``is_head`` the answer does not say which one is current.
     """
 
     atom_id: UUID

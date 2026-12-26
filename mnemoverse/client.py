@@ -484,12 +484,14 @@ class MnemoClient:
         )
 
     def history(self, atom_id: UUID | str) -> HistoryResponse:
-        """List every revision of one memory, oldest to newest.
+        """List the available revisions of one memory, oldest to newest.
 
         ``atom_id`` is the id of any of its revisions. A memory replaced with
         ``supersedes`` is kept, not deleted, and is listed here even when reads
-        hide it. The current revision has ``is_head``. ``dangling`` and
-        ``truncated`` say what the list leaves out.
+        hide it. The current revision has ``is_head``. A long history comes back
+        as a part, with ``truncated`` set, and ``dangling`` lists revisions that
+        are no longer available. When no revision has ``is_head``, the answer
+        does not say which one is current.
 
         An id that is not a memory of this account is a :class:`MnemoError`
         with ``status`` 404, and so is an entry of a shared room, which has no

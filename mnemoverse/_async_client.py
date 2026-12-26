@@ -379,7 +379,7 @@ class AsyncMnemoClient:
         ones: each carries ``superseded_by``, and any item that replaced
         something carries ``supersedes``. History competes under the same
         ranking and ``top_k`` as everything else, so a read may return part of
-        a chain; for the whole chain, use :meth:`history`.
+        a chain; :meth:`history` follows the chain itself.
         ``fingerprint`` asks for an exact episodic match on a fingerprint given
         at write time (``episodic_hit`` on the response says whether it hit).
 
@@ -500,15 +500,18 @@ class AsyncMnemoClient:
         return RecentResponse.model_validate(data)
 
     async def history(self, atom_id: UUID | str) -> HistoryResponse:
-        """List every revision of one memory, oldest to newest.
+        """List the available revisions of one memory, oldest to newest.
 
         ``atom_id`` is the id of any of its revisions. A memory replaced with
         ``supersedes`` is kept, not deleted, and is listed here even when reads
         hide it. The current revision has ``is_head``. A memory that was never
         replaced is a list of one.
 
-        Read ``dangling`` and ``truncated`` too: they say when a revision is no
-        longer available and when the service stopped before the end.
+        Read ``truncated`` and ``dangling`` too. The service reads a limited
+        number of revisions, so a long history comes back as a part, with
+        ``truncated`` set. ``dangling`` lists revisions that are no longer
+        available. When no revision has ``is_head``, the answer does not say
+        which one is current.
 
         An id that is not a memory of this account is a :class:`MnemoError`
         with ``status`` 404. That includes entries of a shared room, which

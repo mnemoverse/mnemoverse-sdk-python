@@ -101,7 +101,7 @@ async with AsyncMnemoClient(api_key="mk_live_YOUR_KEY") as client:
 | `write_batch(items)` | Store up to 500 memories |
 | `read(query, top_k, domain, since, until, order_by, exclude_author, include_history, fingerprint, concept)` | Natural-language search: "what do I know about X" |
 | `recent(domain, since, until, exclude_author, limit, cursor, include_history, time_basis, concept)` | Newest-first feed: "what happened lately" |
-| `history(atom_id)` | Every revision of one memory, oldest to newest |
+| `history(atom_id)` | The available revisions of one memory, oldest to newest |
 | `graph(seeds, depth, domain, min_weight, limit)` | Bounded read of the concept-association graph around `seeds` |
 | `feedback(atom_ids, outcome)` | Report success/failure |
 | `stats()` | Memory statistics |
@@ -208,7 +208,8 @@ and `reason`.
 ### What a memory said before
 
 `supersedes` replaces a memory with a new one. The old one is kept, and
-`history()` lists every revision, oldest to newest, from the id of any of them:
+`history()` lists the available revisions, oldest to newest, from the id of any
+of them:
 
 ```python
 old = client.read("where is the office?").items[0]
@@ -217,11 +218,15 @@ client.write("The office is in Paris.", supersedes=[old.atom_id])
 history = client.history(old.atom_id)
 for revision in history.revisions:
     print(revision.created_at, revision.content, "(current)" if revision.is_head else "")
+if history.truncated or history.dangling:
+    print("This is a part of the history.")
 ```
 
-`history.dangling` lists the ids of revisions that are no longer available.
-`history.truncated` is `True` when the service stopped before the end. An entry
-in a shared room cannot be replaced, so it has no history.
+The service reads a limited number of revisions, so a long history comes back as
+a part, with `history.truncated` set. `history.dangling` lists the ids of
+revisions that are no longer available. When no revision has `is_head`, the
+answer does not say which one is current. For an entry of a shared room the
+service answers 404: an entry there cannot be replaced.
 
 ## Limits
 

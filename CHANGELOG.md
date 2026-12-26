@@ -42,13 +42,14 @@ new fields still parses.
   seconds and store a moment in 1970.
 - **`occurred_at` on `MemoryItem` and `RecentItem`.** `None` when the write gave
   no date.
-- **`history(atom_id)`:** every revision of one memory, oldest to newest, from
-  the id of any of them (`GET /memory/atoms/{id}/chain`). A memory replaced with
-  `supersedes` is kept, and this lists it even when reads hide it. A read with
-  `include_history=True` can return only a part of the history. Two fields say
-  what this one leaves out: `dangling` holds the ids that are no longer
-  available, `truncated` is `True` when the service stopped before the end. New
-  public types: `HistoryResponse` and `HistoryRevision`.
+- **`history(atom_id)`:** the available revisions of one memory, oldest to
+  newest, from the id of any of them (`GET /memory/atoms/{id}/chain`). A memory
+  replaced with `supersedes` is kept, and this lists it even when reads hide it.
+  The service reads a limited number of revisions, so a long history comes back
+  as a part, with `truncated` set. `dangling` holds the ids that are no longer
+  available. The current revision has `is_head`; when none has it, the answer
+  does not say which one is current. New public types: `HistoryResponse` and
+  `HistoryRevision`.
 - **`duplicate_of` on `WriteResponse`:** the id of the memory that already has
   the same text, when the write was refused as an exact duplicate. `None` in
   every other case.
